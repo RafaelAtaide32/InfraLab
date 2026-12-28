@@ -1,0 +1,69 @@
+#!/usr/bin/env python3
+import json
+import os
+import subprocess
+import sys
+from ipaddress import ip_network
+from pathlib import Path
+
+os.chdir(Path(__file__).resolve().parent)
+compose = ["docker", "compose", "-p", "infralab-fase01", "--project-directory", ".",
+           "-f", "../01-linux-docker/compose.yaml", "-f", "dns.yaml"]
+
+
+def output(*args):
+    return subprocess.check_output(args, text=True).strip()
+
+
+def check():
+    model = json.loads(output(*compose, "--profile", "teste", "config", "--format", "json"))
+    lab = model["networks"]["lab"]
+    target = ip_network(lab["ipam"]["config"][0]["subnet"])
+    ids = output("docker", "network", "ls", "-q").split()
+    networks = json.loads(output("docker", "network", "inspect", *ids))
+    owned = None
+    for net in networks:
+        subnets = [ip_network(c["Subnet"]) for c in net["IPAM"]["Config"] or [] if c.get("Subnet")]
+        if net["Name"] == lab["name"]:
+            labels = net.get("Labels") or {}
+            if not (labels.get("com.docker.compose.project") == model["name"]
+                    and labels.get("com.docker.compose.network") == "lab"
+                    and net["Internal"] and net["Driver"] == "bridge" and subnets == [target]):
+                sys.exit("Rede homônima incompatível.")
+            owned = "br-" + net["Id"][:12]
+        elif any(target.overlaps(s) for s in subnets):
+            sys.exit(f"Conflito Docker com {net['Name']}")
+    routes = json.loads(output("ip", "-j", "-4", "route", "show", "table", "all"))
+    for route in routes:
+        dst = route.get("dst", "default")
+        if dst in ("default", "0.0.0.0/0") or (owned and route.get("dev") == owned):
+            continue
+        if target.overlaps(ip_network(dst, strict=False)):
+            sys.exit(f"Conflito com rota {dst}")
+    print(f"{target} sem sobreposição detectada.", flush=True)
+
+
+def run(*args):
+    subprocess.run(args, check=True)
+
+
+try:
+    action = sys.argv[1:]
+    if action in (["up"], ["check"]):
+        check()
+        if action == ["up"]:
+            run(*compose, "up", "-d", "--wait")
+    elif action == ["test"]:
+        run(*compose, "run", "--rm", "-T", "cliente")
+        status = output("curl", "--noproxy", "*", "-sS", "--max-time", "5",
+                        "-o", "/dev/null", "-w", "%{http_code}", "http://127.0.0.1:8080/")
+        print("Host HTTP", status, flush=True)
+        if status != "200":
+            sys.exit(1)
+        run(*compose, "stats", "--no-stream")
+    elif action in (["stop"], ["down"], ["ps"], ["config"]):
+        run(*compose, *action)
+    else:
+        sys.exit("Uso: ./lab check|up|test|ps|stop|down|config")
+except subprocess.CalledProcessError as error:
+    sys.exit(error.returncode)

@@ -1,0 +1,12 @@
+services:
+  glpi:
+    ports: ["127.0.0.1:8082:80"]
+    networks:
+      dados: {}
+      acesso: {gw_priority: 1}
+      lab: {aliases: [glpi]}
+networks:
+  acesso: {}
+  lab:
+    external: true
+    name: infralab-interna

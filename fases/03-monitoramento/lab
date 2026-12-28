@@ -1,0 +1,167 @@
+#!/usr/bin/env python3
+import sys
+sys.dont_write_bytecode = True
+import json
+import os
+import secrets
+import time
+import socket
+import subprocess
+from pathlib import Path
+from monitor import HOST, Zabbix, grafana, wait_for
+
+os.chdir(Path(__file__).resolve().parent)
+compose = ["docker", "compose", "-p", "infralab-fase03", "-f", "compose.yaml"]
+env = Path(".env")
+keys = "DB_PASSWORD PG_ADMIN GF_PASSWORD GF_KEY READER_PASSWORD ZBX_PASSWORD".split()
+ports = {"web": (8081, 8080), "grafana": (3000, 3000)}
+
+
+def output(*args):
+    return subprocess.check_output(args, text=True).strip()
+
+
+def run(*args):
+    subprocess.run([*compose, *args], check=True)
+
+
+def credentials(create):
+    if env.is_symlink():
+        sys.exit(".env não pode ser um link.")
+    if create and not env.exists():
+        if output("docker", "volume", "ls", "-q", "--filter",
+                  "label=com.docker.compose.project=infralab-fase03"):
+            sys.exit("Volumes existentes. Restaure o .env original.")
+        with open(env, "x", opener=lambda path, flags: os.open(path, flags, 0o600)) as f:
+            for key in keys:
+                print(key+"=Aa9!"+secrets.token_hex(24), file=f)
+    if not env.exists() or env.stat().st_mode & 0o077:
+        sys.exit("Necessário .env local com modo 600. Inicialize com ./lab up.")
+    values = dict(line.split("=", 1) for line in env.read_text().splitlines())
+    for key in keys:
+        os.environ[key] = values[key]
+    return values
+
+
+def check_ports(running=False):
+    for service, (port, internal) in ports.items():
+        if output(*compose, "ps", "-q", service):
+            if output(*compose, "port", service, str(internal)) != f"127.0.0.1:{port}":
+                sys.exit("Publicação inesperada em "+service)
+        elif running:
+            sys.exit(service+" não está em execução.")
+        else:
+            try:
+                with socket.socket() as sock:
+                    sock.bind(("127.0.0.1", port))
+            except OSError as exc:
+                sys.exit(f"Porta 127.0.0.1:{port} indisponível para {service} ({exc})")
+
+
+def check_lab():
+    net = json.loads(output("docker", "network", "inspect", "infralab-interna"))[0]
+    ips = {c["IPv4Address"].split("/")[0] for c in net["Containers"].values()}
+    if not net["Internal"] or not {"172.29.240.2", "172.29.240.10"} <= ips:
+        sys.exit("Verifique a rede e inicie a Fase 02 antes do monitoramento.")
+
+
+def finish(values):
+    from maintenance import recovery, rotate, journal
+    progress = Path("../../PROGRESS.md")
+    section = "### Encerramento da Fase 03"
+    pending = "Fase 03 aberta até validar a rotação coordenada, as integrações e a recuperação do evento via API no host."
+    rotated = "Rotação da Fase 03 validada no host"
+    text = progress.read_text()
+    if section not in text:
+        sys.exit("Seção de encerramento ausente em PROGRESS.md")
+    if pending not in text:
+        sys.exit("Confira o encerramento já registrado em PROGRESS.md")
+    if rotated not in text or journal.exists():
+        rotate(values, compose, keys, check_ports)
+        values = credentials(False)
+        stamp = time.strftime("%Y-%m-%d %H:%M:%S %Z")
+        text = text.replace(section, section+f"\n\n{rotated} em {stamp}. PostgreSQL, Zabbix e painéis com novas amostras conferidos.")
+        progress.write_text(text)
+    check_ports(True)
+    evidence = recovery(values)
+    progress.write_text(text.replace(pending, "Fase 03 concluída. "+evidence+"."))
+    print("Fase 03 concluída e registrada em PROGRESS.md.")
+
+
+def main(action):
+    if action == "up":
+        check_lab()
+    values = credentials(action == "up")
+    if action in ("ps", "stop", "down"):
+        run(action)
+        return
+    if action == "finish":
+        finish(values)
+        return
+    if action in ("recovery", "rotate"):
+        from maintenance import recovery, rotate
+        if action == "recovery":
+            check_ports(True)
+            recovery(values)
+        else:
+            rotate(values, compose, keys, check_ports)
+    elif action == "colors":
+        check_ports(True)
+        grafana(values["GF_PASSWORD"], colors=True)
+        print("Cores de disponibilidade atualizadas no Grafana.")
+    elif action == "apply":
+        check_ports(True)
+        path = "/usr/lib/zabbix/externalscripts/probe"
+        if output(*compose, "exec", "-T", "server", "cat", path) != Path("probe").read_text().strip():
+            sys.exit("A montagem da sonda está desatualizada. Reinicie apenas o server.")
+        z = Zabbix()
+        z.login(values["ZBX_PASSWORD"])
+        try:
+            host = z.call("host.get", filter={"host": HOST})[0]
+            z.configure(host["hostid"])
+        finally:
+            z.call("user.logout")
+        grafana(values["GF_PASSWORD"], setup=True)
+        print("Itens, triggers e dashboard atualizados.")
+    elif action == "up":
+        run("config", "--quiet")
+        check_ports()
+        run("up", "-d", "--wait", "--wait-timeout", "240")
+        check_ports(True)
+        z = Zabbix()
+        z.login(values["ZBX_PASSWORD"], bootstrap=True)
+        try:
+            z.setup(values["READER_PASSWORD"])
+        finally:
+            z.call("user.logout")
+        grafana(values["GF_PASSWORD"], setup=True)
+        print("Zabbix http://127.0.0.1:8081 · Grafana http://127.0.0.1:3000/d/infralab")
+    else:
+        check_ports(True)
+        run("exec", "-T", "server", "sh", "-ec",
+            "test -x /usr/lib/zabbix/externalscripts/probe && command -v bash curl busybox grep && "
+            "busybox --list | grep -qx nslookup && busybox --list | grep -qx timeout")
+        since = int(time.time()) + 1
+        http = int(action != "test-down")
+        z = Zabbix()
+        z.login(values["ZBX_PASSWORD"])
+        try:
+            wait_for(lambda: z.verify(since, http), 180)
+        finally:
+            z.call("user.logout")
+        grafana(values["GF_PASSWORD"], since=since, http=http)
+        run("stats", "--no-stream")
+
+
+if len(sys.argv) != 2 or sys.argv[1] not in ("up", "finish", "rotate", "recovery", "apply", "colors", "ps", "test", "test-down", "stop", "down"):
+    sys.exit("Uso: ./lab up|finish|rotate|recovery|apply|colors|ps|test|test-down|stop|down")
+try:
+    if sys.argv[1] in ("rotate", "finish"):
+        import fcntl
+        lock = open("lab", "r")
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    main(sys.argv[1])
+except subprocess.CalledProcessError as exc:
+    sys.exit(exc.returncode)
+except (RuntimeError, OSError, ValueError, KeyError, IndexError) as exc:
+    sys.exit(str(exc))

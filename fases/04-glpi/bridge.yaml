@@ -1,0 +1,28 @@
+name: infralab-chamados
+services:
+  sync:
+    image: python:3.13.9-alpine3.22
+    user: "${LAB_UID:?}:${LAB_GID:?}"
+    command: ["python","-Bu","/sync.py"]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    volumes:
+      - ./sync.py:/sync.py:ro
+      - ./.bridge:/state
+    networks: [lab, painel]
+    mem_limit: 96m
+    cpus: 0.2
+    pids_limit: 16
+    restart: "no"
+    logging:
+      driver: json-file
+      options: {max-size: "2m", max-file: "3"}
+    healthcheck:
+      test: ["CMD","python","-c","import os,time; assert time.time()-os.stat('/state/ok').st_mtime < 150"]
+      interval: 15s
+      timeout: 5s
+      retries: 8
+networks:
+  lab: {external: true, name: infralab-interna}
+  painel: {external: true, name: infralab-fase03_painel}

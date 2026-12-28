@@ -1,0 +1,65 @@
+services:
+  nginx:
+    networks:
+      default:
+        gw_priority: 1
+      lab:
+        ipv4_address: 172.29.240.10
+
+  coredns:
+    image: coredns/coredns:1.15.0
+    cap_add: [NET_BIND_SERVICE]
+    command: ["-conf", "/etc/coredns/Corefile"]
+    volumes:
+      - ./config:/etc/coredns:ro
+    networks:
+      lab:
+        ipv4_address: 172.29.240.2
+    user: "65534:65534"
+    sysctls:
+      net.ipv4.ip_unprivileged_port_start: "53"
+    restart: "no"
+    cpus: 0.25
+    mem_limit: 64m
+    pids_limit: 32
+    environment:
+      GOMAXPROCS: "1"
+    logging:
+      driver: json-file
+      options:
+        max-size: "2m"
+        max-file: "3"
+    <<: &restricted
+      read_only: true
+      cap_drop: [ALL]
+      security_opt: ["no-new-privileges:true"]
+
+  cliente:
+    <<: *restricted
+    profiles: [teste]
+    image: busybox:1.37.0
+    user: "65534:65534"
+    networks: [lab]
+    volumes:
+      - ./resolv.conf:/etc/resolv.conf:ro
+    cpus: 0.25
+    mem_limit: 32m
+    pids_limit: 16
+    command:
+      - sh
+      - -ec
+      - |
+        resposta=$$(nslookup -type=A web.infralab.test 172.29.240.2)
+        echo "$$resposta"
+        echo "$$resposta" | grep -Eq '^Address: +172\.29\.240\.10$$'
+        wget -T 3 -S -O /dev/null http://web.infralab.test/
+
+networks:
+  default: {}
+  lab:
+    name: infralab-interna
+    driver: bridge
+    internal: true
+    ipam:
+      config:
+        - subnet: 172.29.240.0/24

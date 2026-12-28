@@ -1,0 +1,4 @@
+infralab.test:53 {
+    errors
+    file /etc/coredns/db.infralab.test
+}

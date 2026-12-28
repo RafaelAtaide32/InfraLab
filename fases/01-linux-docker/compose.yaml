@@ -1,0 +1,15 @@
+name: infralab-fase01
+
+services:
+  nginx:
+    image: nginx:1.30.9-alpine
+    ports:
+      - "127.0.0.1:8080:80"
+    cpus: 0.5
+    mem_limit: 128m
+    restart: "no"
+    logging:
+      driver: json-file
+      options:
+        max-size: "5m"
+        max-file: "3"

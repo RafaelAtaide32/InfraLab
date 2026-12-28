@@ -1,0 +1,91 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+umask 077
+ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
+LOG_DIR="$ROOT/fases/06-automacao/logs"
+mkdir -p -- "$LOG_DIR"
+chmod 700 "$LOG_DIR"
+LOG="$LOG_DIR/operacao-$(date +%Y%m%d).log"
+touch -- "$LOG"
+chmod 600 "$LOG"
+exec > >(tee -a "$LOG") 2>&1
+trap 'rc=$?; printf "%s action=%s status=%s\n" "$(date --iso-8601=seconds)" "${1:-unknown}" "$rc" >> "$LOG"; exit "$rc"' EXIT
+export DOCKER_CLI_HINTS=false
+
+compose() { docker compose "$@"; }
+wait_healthy() {
+  local ids id status deadline=$((SECONDS + 180))
+  while (( SECONDS < deadline )); do
+    ids="$(docker ps -q --filter "label=com.docker.compose.project=$1" --filter "label=com.docker.compose.service=$2")"
+    [[ -n "$ids" ]] || { sleep 2; continue; }
+    status=0
+    while read -r id; do
+      [[ -n "$id" ]] || continue
+      local health
+      health="$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' "$id")"
+      [[ "$health" == healthy || "$health" == running ]] || status=1
+    done <<< "$ids"
+    (( status == 0 )) && return 0
+    sleep 2
+  done
+  echo "Prontidão excedeu o limite: $1/$2" >&2
+  return 1
+}
+phase02() { (cd "$ROOT/fases/02-rede-dns" && ./lab up); }
+phase03() {
+  (cd "$ROOT/fases/03-monitoramento" && ./lab up)
+  wait_healthy infralab-fase03 postgres
+  wait_healthy infralab-fase03 server
+  wait_healthy infralab-fase03 web
+  wait_healthy infralab-fase03 grafana
+}
+phase04() {
+  (cd "$ROOT/fases/04-glpi" && ./lab up)
+  wait_healthy infralab-fase04 db
+  wait_healthy infralab-fase04 glpi
+  (cd "$ROOT/fases/04-glpi" && ./lab integrate)
+  wait_healthy infralab-chamados sync
+}
+start_all() { phase02; phase03; phase04; health; }
+stop_all() {
+  local failed=0
+  if ! (cd "$ROOT/fases/04-glpi" && ./lab bridge-stop); then failed=1; fi
+  if ! (cd "$ROOT/fases/04-glpi" && ./lab stop); then failed=1; fi
+  if ! (cd "$ROOT/fases/03-monitoramento" && ./lab stop); then failed=1; fi
+  if ! (cd "$ROOT/fases/02-rede-dns" && ./lab stop); then failed=1; fi
+  return "$failed"
+}
+health() {
+  docker ps -a --filter label=com.docker.compose.project=infralab-fase01 --format 'table {{.Names}}\t{{.Status}}'
+  docker ps -a --filter label=com.docker.compose.project=infralab-fase03 --format 'table {{.Names}}\t{{.Status}}'
+  docker ps -a --filter label=com.docker.compose.project=infralab-fase04 --format 'table {{.Names}}\t{{.Status}}'
+  docker ps -a --filter label=com.docker.compose.project=infralab-chamados --format 'table {{.Names}}\t{{.Status}}'
+  curl --noproxy '*' -sS -o /dev/null -w 'HTTP 8080 %{http_code}\n' http://127.0.0.1:8080/ || true
+  curl --noproxy '*' -sS -o /dev/null -w 'HTTP 8081 %{http_code}\n' http://127.0.0.1:8081/ || true
+  curl --noproxy '*' -sS -o /dev/null -w 'HTTP 8082 %{http_code}\n' http://127.0.0.1:8082/ || true
+  curl --noproxy '*' -sS -o /dev/null -w 'HTTP 3000 %{http_code}\n' http://127.0.0.1:3000/ || true
+}
+report() {
+  health
+  docker stats --no-stream
+  df -h "$ROOT"
+  docker system df
+  (cd "$ROOT/fases/05-backup-recuperacao" && ./lab verify)
+}
+diagnose() {
+  health
+  for n in infralab-fase01-nginx-1 infralab-fase01-coredns-1 infralab-fase03-postgres-1 infralab-fase03-server-1 infralab-fase03-web-1 infralab-fase03-grafana-1 infralab-fase04-db-1 infralab-fase04-glpi-1 infralab-chamados-sync-1; do
+    docker logs --tail 30 "$n" 2>&1 | sed -E \
+      -e 's/(authorization[=: ]+).*/\1[REDACTED]/Ig' \
+      -e 's/((password|token|secret)[=: ]+|Bearer +)[^ ,;]+/\1[REDACTED]/Ig' || true
+  done
+}
+case "${1:-}" in
+  logs-init) printf 'Inicialização de logs concluída.\n' ;;
+  up) start_all ;;
+  down) stop_all ;;
+  health) health ;;
+  report) report ;;
+  diagnose) diagnose ;;
+  *) echo "Uso: ./lab logs-init|up|down|health|report|diagnose" >&2; exit 2 ;;
+esac

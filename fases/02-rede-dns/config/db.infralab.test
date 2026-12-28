@@ -1,0 +1,6 @@
+$ORIGIN infralab.test.
+$TTL 60
+@   IN SOA ns.infralab.test. hostmaster.infralab.test. ( 2026122201 3600 600 86400 60 )
+@   IN NS  ns.infralab.test.
+ns  IN A   172.29.240.2
+web IN A   172.29.240.10

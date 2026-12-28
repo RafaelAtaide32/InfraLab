@@ -1,0 +1,95 @@
+name: infralab-fase03
+x-base: &base
+  restart: "no"
+  security_opt: ["no-new-privileges:true"]
+  pids_limit: 192
+  logging:
+    driver: json-file
+    options: {max-size: "5m", max-file: "2"}
+
+x-db: &db
+  DB_SERVER_HOST: postgres
+  POSTGRES_DB: zabbix
+  POSTGRES_USER: zabbix
+  POSTGRES_PASSWORD: ${DB_PASSWORD:?execute ./lab up}
+
+services:
+  postgres:
+    <<: *base
+    image: postgres:16.16-alpine
+    networks: [dados]
+    environment:
+      POSTGRES_PASSWORD: ${PG_ADMIN:?execute ./lab up}
+      APP_PASSWORD: ${DB_PASSWORD:?execute ./lab up}
+    volumes:
+      - pg:/var/lib/postgresql/data
+      - ./init.sh:/docker-entrypoint-initdb.d/10-init.sh:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+    mem_limit: 512m
+    cpus: 0.75
+
+  server:
+    <<: *base
+    image: zabbix/zabbix-server-pgsql:alpine-7.0.32
+    networks: [dados, lab]
+    depends_on:
+      postgres: {condition: service_healthy}
+    environment:
+      <<: *db
+      ZBX_STARTPINGERS: "0"
+      ZBX_STARTPOLLERS: "2"
+      ZBX_CACHESIZE: 16M
+      ZBX_TIMEOUT: "8"
+    volumes:
+      - ./probe:/usr/lib/zabbix/externalscripts/probe:ro
+    mem_limit: 512m
+    cpus: 0.75
+
+  web:
+    <<: *base
+    image: zabbix/zabbix-web-nginx-pgsql:alpine-7.0.32
+    networks: [dados, painel]
+    depends_on:
+      server: {condition: service_started}
+    environment:
+      <<: *db
+      ZBX_SERVER_HOST: server
+      PHP_TZ: America/Sao_Paulo
+    ports: ["127.0.0.1:8081:8080"]
+    mem_limit: 512m
+    cpus: 0.5
+
+  grafana:
+    <<: *base
+    image: grafana/grafana:13.4.1
+    depends_on: [web]
+    networks: [painel]
+    ports: ["127.0.0.1:3000:3000"]
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: ${GF_PASSWORD:?execute ./lab up}
+      GF_SECURITY_SECRET_KEY: ${GF_KEY:?execute ./lab up}
+      GF_AUTH_ANONYMOUS_ENABLED: "false"
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_PLUGINS_PREINSTALL_SYNC: alexanderzobnin-zabbix-app@6.13.0
+      READER_PASSWORD: ${READER_PASSWORD:?execute ./lab up}
+    volumes:
+      - grafana:/var/lib/grafana
+      - ./datasource.yaml:/etc/grafana/provisioning/datasources/zabbix.yaml:ro
+      - ./app.yaml:/etc/grafana/provisioning/plugins/zabbix.yaml:ro
+    mem_limit: 512m
+    cpus: 0.5
+
+networks:
+  dados: {internal: true}
+  painel: {}
+  lab:
+    external: true
+    name: infralab-interna
+volumes:
+  pg: {}
+  grafana: {}

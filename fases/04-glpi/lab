@@ -1,0 +1,135 @@
+#!/usr/bin/env python3
+import json
+import os
+from pathlib import Path
+import secrets
+import socket
+import subprocess
+import sys
+import time
+from urllib import request
+
+os.chdir(Path(__file__).resolve().parent)
+base = ["docker", "compose", "-p", "infralab-fase04", "-f", "compose.yaml"]
+full = base + ["-f", "acesso.yaml"]
+env = Path(".env")
+keys = ("DB_ROOT_PASSWORD", "GLPI_DB_PASSWORD", "GLPI_ADMIN_PASSWORD")
+
+
+def output(*args):
+    return subprocess.check_output(args, text=True).strip()
+
+
+def run(*args):
+    subprocess.run(args, check=True)
+
+
+def credentials(create):
+    if env.is_symlink():
+        sys.exit("Link simbólico recusado.")
+    if create and not env.exists():
+        if output("docker", "volume", "ls", "-q", "--filter",
+                  "label=com.docker.compose.project=infralab-fase04"):
+            sys.exit("Restaure o .env correspondente aos volumes existentes.")
+        with open(env, "x", opener=lambda p, f: os.open(p, f, 0o600)) as f:
+            for k in keys:
+                print(k+"=Az7!"+secrets.token_hex(22), file=f)
+            print("GLPI_INITIALIZED=0", file=f)
+    if not env.exists() or env.stat().st_mode & 0o077:
+        sys.exit("Arquivo .env ausente ou permissões inseguras.")
+    values = dict(line.split("=", 1) for line in env.read_text().splitlines())
+    for k in keys[:2]:
+        os.environ[k] = values[k]
+    return values
+
+
+def accounts(values, init=False):
+    php = Path("contas.php").read_text().removeprefix("<?php")
+    data = json.dumps(dict(init=init, password=values["GLPI_ADMIN_PASSWORD"]))
+    result = subprocess.run([*base, "exec", "-T", "glpi", "php", "-r", php],
+                            input=data, text=True, capture_output=True)
+    if result.returncode or result.stdout.strip() != "OK":
+        sys.exit(f"Contas GLPI pendentes. Código do PHP {result.returncode}. Verifique a instalação.")
+
+
+def ready():
+    deadline = time.monotonic()+300
+    while time.monotonic() < deadline:
+        res = subprocess.run([*base, "exec", "-T", "glpi", "php", "-r",
+                              '$s=@file_get_contents("http://127.0.0.1/"); exit($s && str_contains($s,"login_password") ? 0 : 1);'],
+                             capture_output=True, timeout=80)
+        if res.returncode == 0:
+            return
+        time.sleep(4)
+    sys.exit("Login GLPI indisponível. Consulte docker compose logs --tail 30 glpi.")
+
+
+def test(values):
+    if output(*full, "port", "glpi", "80") != "127.0.0.1:8082":
+        sys.exit("Publicação inesperada.")
+    for service in ("db", "glpi"):
+        cid = output(*full, "ps", "-q", service)
+        net = json.loads(output("docker", "inspect", "--format", "{{json .NetworkSettings}}", cid))
+        if service == "db":
+            if any(net["Ports"].values()) or set(net["Networks"]) != {"infralab-fase04_dados"}:
+                sys.exit("Verifique o isolamento do MariaDB.")
+        elif "infralab-interna" not in net["Networks"]:
+            sys.exit("GLPI fora da rede compartilhada.")
+    accounts(values)
+    client = request.build_opener(request.ProxyHandler({}))
+    with client.open("http://127.0.0.1:8082/", timeout=10) as resp:
+        if resp.status != 200 or b"login_password" not in resp.read():
+            sys.exit("Página de login não reconhecida.")
+    print("GLPI HTTP 200 · login disponível · Super-Admin, contas de exemplo e isolamento conferidos")
+    run(*full, "stats", "--no-stream")
+
+
+def main(action):
+    if action == "up":
+        if output("docker", "network", "inspect", "--format", "{{.Internal}}", "infralab-interna") != "true":
+            sys.exit("A rede do laboratório deve estar ativa e interna.")
+    values = credentials(action == "up")
+    if action in ("inventory", "integrate", "bridge-repair", "bridge-test", "bridge-stop"):
+        sys.dont_write_bytecode = True
+        from setup_bridge import bridge, inventory
+        if action == "inventory":
+            inventory(full, output)
+            return
+        if action == "integrate":
+            test(values)
+        bridge(action, full, output, run)
+        return
+    if action in ("ps", "stop", "down"):
+        run(*full, action)
+        return
+    if action == "up":
+        run(*full, "config", "--quiet")
+        if values["GLPI_INITIALIZED"] not in ("0", "1"):
+            sys.exit("Estado de instalação inválido.")
+        if values["GLPI_INITIALIZED"] == "1":
+            for volume in ("glpi", "db"):
+                output("docker", "volume", "inspect", "--format", "{{.Name}}", "infralab-fase04_"+volume)
+        cid = output(*full, "ps", "-q", "glpi")
+        bindings = json.loads(output("docker", "inspect", "--format", "{{json .NetworkSettings.Ports}}", cid)) if cid else {}
+        if not bindings.get("80/tcp"):
+            with socket.socket() as sock:
+                sock.bind(("127.0.0.1", 8082))
+        if values["GLPI_INITIALIZED"] == "0":
+            run(*base, "up", "-d", "--wait", "--wait-timeout", "240")
+            ready()
+            accounts(values, True)
+            accounts(values)
+            with open(".env.tmp", "x", opener=lambda p, f: os.open(p, f, 0o600)) as f:
+                f.write(env.read_text().replace("GLPI_INITIALIZED=0", "GLPI_INITIALIZED=1"))
+            os.replace(".env.tmp", env)
+        run(*full, "up", "-d", "--wait", "--wait-timeout", "240")
+        ready()
+    test(values)
+
+
+if len(sys.argv) != 2 or sys.argv[1] not in ("up", "test", "ps", "stop", "down", "inventory", "integrate", "bridge-repair", "bridge-test", "bridge-stop"):
+    sys.exit("Uso: ./lab up|test|ps|stop|down|inventory|integrate|bridge-repair|bridge-test|bridge-stop")
+try:
+    main(sys.argv[1])
+except (OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
+    sys.exit(str(exc))

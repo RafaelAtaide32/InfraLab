@@ -1,0 +1,514 @@
+#!/usr/bin/env python3
+import argparse
+from contextlib import closing, contextmanager
+from datetime import datetime
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import secrets
+import shutil
+import signal
+import socket
+import sqlite3
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[1]
+DEST = Path(os.environ.get("INFRALAB_BACKUP_DIR", HERE / "backups")).expanduser()
+F1, F2, F3, F4 = ("01-linux-docker", "02-rede-dns", "03-monitoramento", "04-glpi")
+PG, DB, TAR = "postgres:16.16-alpine", "mariadb:11.4.14", "busybox:1.37"
+VOLUMES = {
+    "pg": ("infralab-fase03_pg", "/var/lib/postgresql/data"),
+    "db": ("infralab-fase04_db", "/var/lib/mysql"),
+    "grafana": ("infralab-fase03_grafana", "/var/lib/grafana"),
+    "glpi": ("infralab-fase04_glpi", "/var/glpi"),
+}
+LABEL = "infralab.fase05"
+USERS_DUMP = 'MYSQL_PWD="$MARIADB_ROOT_PASSWORD" mariadb-dump -uroot --system=users --replace --skip-comments --skip-dump-date'
+MYSQL = 'MYSQL_PWD="$MARIADB_ROOT_PASSWORD" mariadb -uroot --binary-mode'
+
+
+def docker(*args, **kwargs):
+    return subprocess.run(["docker", *args], check=True, **kwargs)
+
+
+def output(*args):
+    return docker(*args, stdout=subprocess.PIPE, text=True).stdout.strip()
+
+
+def transfer(name, script, path, restore=False):
+    with path.open("rb" if restore else "wb") as stream:
+        result = subprocess.run(
+            ["docker", "exec", *(["-i"] if restore else []), name, "sh", "-ec", script],
+            stdin=stream if restore else None,
+            stdout=subprocess.DEVNULL if restore else stream,
+            stderr=subprocess.DEVNULL,
+        )
+    if result.returncode:
+        raise RuntimeError(f"Falha {'na importação de' if restore else 'na captura de'} {path.name}")
+
+
+@contextmanager
+def resources():
+    tag = secrets.token_hex(12)
+    label = f"{LABEL}={tag}"
+    try:
+        yield tag, label
+    finally:
+        remaining = []
+        for kind in ("container", "volume", "network"):
+            flags = ["-aq"] if kind == "container" else ["-q"]
+            try:
+                for identifier in output(kind, "ls", *flags, "--filter", f"label={label}").split():
+                    subprocess.run(["docker", kind, "rm", *(["-f", "-v"] if kind == "container" else []),
+                                    identifier], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                if output(kind, "ls", *flags, "--filter", f"label={label}"):
+                    remaining.append(kind)
+            except (OSError, subprocess.SubprocessError):
+                remaining.append(kind)
+        if remaining:
+            raise RuntimeError(f"Limpeza não confirmada ({', '.join(remaining)}). Filtro: {label}")
+        print(f"Limpeza confirmada · {label} · zero containers, volumes e redes")
+
+
+def volume_tar(volume, path, label, restore=False):
+    docker("volume", "inspect", volume, stdout=subprocess.DEVNULL)
+    with path.open("rb" if restore else "wb") as stream:
+        docker("run", "--rm", *(["-i"] if restore else []), "--label", label, "--network", "none",
+               "--security-opt", "no-new-privileges:true",
+               "--mount", f"type=volume,source={volume},target=/data,volume-nocopy"
+               + ("" if restore else ",readonly"), TAR, "tar", "-C", "/data",
+               "-xpf" if restore else "-cf", "-", *([] if restore else ["."]),
+               stdin=stream if restore else None, stdout=None if restore else stream)
+
+
+def service(project, name, required=True):
+    ids = output("container", "ls", "-aq", "--filter", f"label=com.docker.compose.project={project}",
+                 "--filter", f"label=com.docker.compose.service={name}").split()
+    if len(ids) > 1 or (required and not ids):
+        raise RuntimeError(f"Confira os containers de {project}/{name}.")
+    return ids[0] if ids else None
+
+
+def state(identifier):
+    return output("inspect", "-f", "{{.State.Status}}", identifier)
+
+
+@contextmanager
+def quiet_writers():
+    plan = [("infralab-chamados", "sync"), ("infralab-fase04", "glpi"),
+            ("infralab-fase03", "grafana"), ("infralab-fase03", "web"),
+            ("infralab-fase03", "server")]
+    running = []
+    for project, name in plan:
+        identifier = service(project, name, required=False)
+        if identifier:
+            status = state(identifier)
+            if status not in {"running", "exited", "created"}:
+                raise RuntimeError(f"Estado incompatível com a captura: {project}/{name} ({status})")
+            if status == "running":
+                running.append((identifier, name))
+    stopped = []
+    try:
+        for identifier, name in running:
+            stopped.append(identifier)
+            # Python como PID 1 pode ignorar SIGTERM sem um handler instalado.
+            stop_signal = "SIGINT" if name == "sync" else "SIGTERM"
+            docker("stop", "--signal", stop_signal, "--time", "30", identifier, stdout=subprocess.DEVNULL)
+            if output("inspect", "-f", "{{.State.ExitCode}}", identifier) == "137":
+                raise RuntimeError(f"Parada forçada durante a captura: {identifier}")
+        yield
+    finally:
+        failed = []
+        for identifier in reversed(stopped):
+            try:
+                if state(identifier) != "running":
+                    docker("start", identifier, stdout=subprocess.DEVNULL)
+                if state(identifier) != "running":
+                    failed.append(identifier)
+            except (OSError, subprocess.SubprocessError):
+                failed.append(identifier)
+        if failed:
+            raise RuntimeError("Retomada não confirmada: " + " ".join(failed))
+
+
+def digest(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def private_file(path):
+    if path.is_symlink() or not path.is_file() or path.stat().st_mode & 0o077:
+        raise RuntimeError(f"Arquivo privado ausente ou com permissões inseguras: {path.name}")
+    return path
+
+
+def settings(path):
+    return dict(line.split("=", 1) for line in private_file(path).read_text().splitlines()
+                if line and not line.startswith("#"))
+
+
+def project_copy(target):
+    paths = [".gitignore", "AGENTS.md", "README.md", "PROGRESS.md", "docs/incidents/*.md"]
+    paths += [
+        f"fases/{phase}/{pattern}" for phase, patterns in (
+            (F1, ("compose.yaml", "README.md")),
+            (F2, ("dns.yaml", "lab", "resolv.conf", "config/Corefile", "config/db.infralab.test")),
+            (F3, (".env", "*.yaml", "init.sh", "lab", "probe", "*.py", "README.md")),
+            (F4, (".env", "*.yaml", "lab", "*.php", "*.py", "README.md")),
+            (HERE.name, ("lab", "README.md")),
+        ) for pattern in patterns
+    ]
+    for pattern in paths:
+        for source in ROOT.glob(pattern):
+            dest = target / source.relative_to(ROOT)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(source, dest)
+
+
+def backup():
+    keep = int(os.environ.get("INFRALAB_BACKUP_KEEP", "7"))
+    if keep < 1:
+        raise RuntimeError("INFRALAB_BACKUP_KEEP deve ser >= 1")
+    for phase in (F3, F4):
+        private_file(ROOT / "fases" / phase / ".env")
+    bridge = ROOT / "fases" / F4 / ".bridge"
+    if bridge.is_symlink() or bridge.stat().st_mode & 0o077:
+        raise RuntimeError("Verifique .bridge e suas permissões.")
+    private_file(bridge / "config.json")
+    if (ROOT / "fases" / F3 / ".rotate").exists():
+        raise RuntimeError("Finalize a rotação de credenciais antes do backup.")
+    DEST.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if DEST.is_symlink() or DEST.stat().st_mode & 0o077:
+        raise RuntimeError("Use um diretório de backup privado com modo 700.")
+    with (bridge / "backup.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with tempfile.TemporaryDirectory(dir=DEST, prefix=".backup-") as work:
+            capture(Path(work), keep, bridge)
+
+
+def capture(work, keep, bridge):
+    started = time.monotonic()
+    created = datetime.now().astimezone()
+    payload = work / "infralab"
+    payload.mkdir()
+    (payload / "bridge").mkdir()
+    # Prepare a imagem e verifique os bancos antes da janela de interrupção.
+    if subprocess.run(["docker", "image", "inspect", TAR], capture_output=True).returncode:
+        docker("pull", TAR)
+    pg = service("infralab-fase03", "postgres")
+    db = service("infralab-fase04", "db")
+    if state(pg) != "running" or state(db) != "running":
+        raise RuntimeError("PostgreSQL e MariaDB devem estar ativos.")
+    with resources() as (_, label):
+        downtime = time.monotonic()
+        with quiet_writers():
+            transfer(pg, "pg_dumpall -U postgres", payload / "postgres.sql")
+            transfer(db, 'MYSQL_PWD="$MARIADB_ROOT_PASSWORD" mariadb-dump -uroot '
+                     '--lock-all-tables --routines --events --databases glpi', payload / "mariadb.sql")
+            transfer(db, USERS_DUMP, payload / "mariadb-users.sql")
+            transfer(db, "cat /var/lib/mysql/.my-healthcheck.cnf", payload / "mariadb-healthcheck.cnf")
+            for key in ("grafana", "glpi"):
+                volume_tar(VOLUMES[key][0], payload / f"{key}.tar", label)
+            shutil.copy2(bridge / "config.json", payload / "bridge")
+            uri = (bridge / "events.sqlite").as_uri() + "?mode=ro"
+            with closing(sqlite3.connect(uri, uri=True)) as source, closing(
+                sqlite3.connect(payload / "bridge/events.sqlite")
+            ) as dest:
+                source.backup(dest)
+            project_copy(payload / "config")
+        window = round(time.monotonic() - downtime, 2)
+    name = f"infralab-{created:%Y%m%dT%H%M%S%z}.tar.gz"
+    archive = work / name
+    with tarfile.open(archive, "w:gz") as tar:
+        tar.add(payload, arcname="infralab")
+    manifest = dict(format=2, created=created.isoformat(), file=name, bytes=archive.stat().st_size,
+                    sha256=digest(archive), duration_seconds=round(time.monotonic()-started, 2),
+                    maintenance_seconds=window)
+    sidecar = archive.with_suffix(".json")
+    sidecar.write_text(json.dumps(manifest, indent=2) + "\n")
+    os.replace(archive, DEST / name)
+    os.replace(sidecar, DEST / sidecar.name)
+    for old in sorted(DEST.glob("infralab-*.tar.gz"))[:-keep]:
+        old.unlink()
+        old.with_suffix(".json").unlink(missing_ok=True)
+    print(json.dumps(manifest, indent=2))
+
+
+def verified(archive):
+    manifest = json.loads(private_file(archive.with_suffix(".json")).read_text())
+    if (private_file(archive).stat().st_size != manifest["bytes"]
+            or digest(archive) != manifest["sha256"] or manifest["file"] != archive.name):
+        raise RuntimeError(f"Integridade inválida: {archive.name}")
+    return manifest
+
+
+@contextmanager
+def unpack(archive):
+    manifest = verified(archive)
+    with tempfile.TemporaryDirectory(prefix="infralab-restore-") as temp:
+        with tarfile.open(archive, "r:gz") as tar:
+            for member in tar.getmembers():
+                path = Path(member.name)
+                if (path.is_absolute() or ".." in path.parts or path.parts[:1] != ("infralab",)
+                        or not (member.isdir() or member.isfile())):
+                    raise RuntimeError("Entrada inválida no backup.")
+            tar.extractall(temp, filter="data")
+        version = manifest.get("format", 1)
+        if version not in (1, 2):
+            raise RuntimeError("Formato de backup incompatível.")
+        yield Path(temp) / "infralab", version
+
+
+def wait_exec(name, *args):
+    deadline = time.monotonic() + 180
+    while time.monotonic() < deadline:
+        if subprocess.run(["docker", "exec", name, *args], capture_output=True).returncode == 0:
+            return
+        if state(name) != "running":
+            break
+        time.sleep(2)
+    raise RuntimeError(f"Serviço indisponível: {name}")
+
+
+def mysql(name, sql, env=None, user="root"):
+    script = MYSQL if user == "root" else 'MYSQL_PWD="$IL_ADMIN_PASSWORD" mariadb --binary-mode -u "$1"'
+    flags = ["-e", "IL_ADMIN_PASSWORD"] if user != "root" else []
+    result = subprocess.run(
+        ["docker", "exec", "-i", *flags, name, "sh", "-ec", script + (" -h127.0.0.1" if user == "glpi" else "") + " -BN", "sh", user],
+        input=sql, capture_output=True, text=True, env=env,
+    )
+    if result.returncode:
+        raise RuntimeError("Falha na consulta administrativa MariaDB.")
+    return result.stdout.strip()
+
+
+def restore_maria(name, payload, version):
+    wait_exec(name, "healthcheck.sh", "--connect", "--innodb_initialized")
+    if version == 1:
+        source = (payload / "mariadb.sql").read_bytes()
+        marker = b"-- Current Database: `glpi`\n"
+        if marker not in source:
+            raise RuntimeError("Seção GLPI ausente no dump legado.")
+        legacy = payload / "glpi-legacy.sql"
+        legacy.write_bytes(b"CREATE DATABASE IF NOT EXISTS glpi;\nUSE glpi;\n"
+                           + source.split(marker, 1)[1].split(b"\n-- Current Database:", 1)[0])
+        transfer(name, MYSQL, legacy, restore=True)
+        return
+    transfer(name, MYSQL, payload / "mariadb.sql", restore=True)
+    admin = "il_" + secrets.token_hex(8)
+    password = secrets.token_hex(24)
+    account = f"'{admin}'@'localhost'"
+    mysql(name, f"CREATE USER {account} IDENTIFIED BY '{password}';"
+          f"GRANT ALL ON *.* TO {account} WITH GRANT OPTION;"
+          f"GRANT PROXY ON ''@'%' TO {account} WITH GRANT OPTION;")
+    with (payload / "mariadb-users.sql").open("rb") as source:
+        result = subprocess.run(
+            ["docker", "exec", "-i", "-e", "IL_ADMIN_PASSWORD", name, "sh", "-ec",
+             'MYSQL_PWD="$IL_ADMIN_PASSWORD" mariadb --binary-mode -u "$1"', "sh", admin],
+            env={**os.environ, "IL_ADMIN_PASSWORD": password}, stdin=source,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+    if result.returncode:
+        raise RuntimeError("Falha na importação de contas MariaDB.")
+    mysql(name, f"DROP USER {account};")
+    transfer(name, "umask 077; cat > /var/lib/mysql/.my-healthcheck.cnf; "
+             "chown mysql:mysql /var/lib/mysql/.my-healthcheck.cnf",
+             payload / "mariadb-healthcheck.cnf", restore=True)
+    wait_exec(name, "healthcheck.sh", "--connect", "--innodb_initialized")
+    check = payload / "mariadb-users-restored.sql"
+    transfer(name, USERS_DUMP, check)
+    if sorted(check.read_bytes().splitlines()) != sorted((payload / "mariadb-users.sql").read_bytes().splitlines()):
+        raise RuntimeError("Contas ou privilégios MariaDB divergem do dump.")
+    print("Contas e privilégios MariaDB conferidos por nova exportação")
+
+
+def restore_pg(name, payload, admin):
+    wait_exec(name, "pg_isready", "-h", "127.0.0.1", "-U", admin, "-d", "postgres")
+    transfer(name, f"psql -X -U {admin} -d postgres -v ON_ERROR_STOP=1",
+             payload / "postgres.sql", restore=True)
+    docker("exec", name, "psql", "-X", "-U", "postgres", "-d", "zabbix",
+           "-v", "ON_ERROR_STOP=1", "-c", "SELECT 1 FROM dbversion LIMIT 1",
+           "-c", f"ALTER ROLE {admin} NOLOGIN PASSWORD NULL", stdout=subprocess.DEVNULL)
+
+
+def load_databases(payload, version, volumes, tag, label, network):
+    pg, db = f"il-{tag}-pg", f"il-{tag}-db"
+    pg_admin = "il_" + secrets.token_hex(8)
+    root_pwd = settings(payload / "config/fases" / F4 / ".env")["DB_ROOT_PASSWORD"] if version == 2 else secrets.token_hex(24)
+    for key, name, image, env_args, env in (
+        ("pg", pg, PG, ["-e", f"POSTGRES_USER={pg_admin}", "-e", "POSTGRES_DB=postgres",
+                       "-e", "POSTGRES_PASSWORD"], {**os.environ, "POSTGRES_PASSWORD": secrets.token_hex(24)}),
+        ("db", db, DB, ["-e", "MARIADB_ROOT_HOST=localhost", "-e", "MARIADB_ROOT_PASSWORD"],
+         {**os.environ, "MARIADB_ROOT_PASSWORD": root_pwd}),
+    ):
+        docker("run", "-d", "--name", name, "--label", label, "--network", network,
+               "--security-opt", "no-new-privileges:true", "--memory", "512m", "--cpus", "0.75",
+               "--mount", f"type=volume,src={volumes[key]},dst={VOLUMES[key][1]}",
+               *env_args, image, env=env, stdout=subprocess.DEVNULL)
+    restore_pg(pg, payload, pg_admin)
+    restore_maria(db, payload, version)
+    if mysql(db, "SELECT COUNT(*) FROM glpi.glpi_tickets WHERE id=1;") != "1":
+        raise RuntimeError("Chamado GLPI nº 1 ausente.")
+    if version == 2:
+        # Testa autenticação e acesso pela conta usada pelo GLPI.
+        env = {**os.environ, "IL_ADMIN_PASSWORD": settings(payload / "config/fases" / F4 / ".env")["GLPI_DB_PASSWORD"]}
+        if mysql(db, "SELECT COUNT(*) FROM glpi.glpi_tickets WHERE id=1;", env=env, user="glpi") != "1":
+            raise RuntimeError("Conta GLPI sem acesso ao chamado.")
+    docker("stop", pg, db, stdout=subprocess.DEVNULL)
+
+
+def restore_files(payload, volumes, label):
+    for key in ("grafana", "glpi"):
+        volume_tar(volumes[key], payload / f"{key}.tar", label, restore=True)
+        docker("run", "--rm", "--label", label, "--network", "none",
+               "--mount", f"type=volume,src={volumes[key]},dst=/data,readonly,volume-nocopy",
+               TAR, "sh", "-ec", 'test -n "$(find /data -type f -print -quit)"')
+
+
+def validate_sqlite(payload):
+    uri = (payload / "bridge/events.sqlite").as_uri() + "?mode=ro"
+    with closing(sqlite3.connect(uri, uri=True)) as db:
+        if (db.execute("PRAGMA integrity_check").fetchall() != [("ok",)]
+                or db.execute("SELECT event,ticket,recovery FROM tickets WHERE event=15").fetchone() != (15, 1, 16)):
+            raise RuntimeError("Integridade SQLite ou vínculo do chamado divergente.")
+
+
+def restore_test(archive):
+    started = time.monotonic()
+    with unpack(archive) as (payload, version):
+        validate_sqlite(payload)
+        with resources() as (tag, label):
+            network = f"il-restore-{tag}"
+            docker("network", "create", "--internal", "--label", label, network, stdout=subprocess.DEVNULL)
+            volumes = {key: f"{network}-{key}" for key in VOLUMES}
+            for volume in volumes.values():
+                docker("volume", "create", "--label", label, volume, stdout=subprocess.DEVNULL)
+            load_databases(payload, version, volumes, tag, label, network)
+            restore_files(payload, volumes, label)
+    print(f"Restauração validada · chamado 1 · SQLite íntegro · vínculo (15, 1, 16) · "
+          f"arquivos Grafana/GLPI presentes · {time.monotonic()-started:.2f} s com limpeza")
+
+
+def compose(directory, files, *args, extra=None):
+    # A configuração recuperada prevalece sobre variáveis exportadas no terminal.
+    env = {**os.environ}
+    if (directory / ".env").exists():
+        for key in settings(directory / ".env"):
+            env.pop(key, None)
+    env.update(extra or {})
+    subprocess.run(["docker", "compose", *(arg for path in files for arg in ("-f", path)), *args],
+                   cwd=directory, env=env, check=True)
+
+
+def reconstruct(archive, destination):
+    destination = destination.absolute()
+    if destination.exists() or destination.is_symlink():
+        raise RuntimeError("Informe um diretório de destino que ainda não exista.")
+    with unpack(archive) as (payload, version):
+        if version != 2:
+            raise RuntimeError("A reconstrução exige um pacote com configurações completas e contas MariaDB.")
+        validate_sqlite(payload)
+        for kind in ("container", "network", "volume"):
+            for project in ("infralab-fase01", "infralab-fase03", "infralab-fase04", "infralab-chamados"):
+                if output(kind, "ls", "-aq" if kind == "container" else "-q",
+                          "--filter", f"label=com.docker.compose.project={project}"):
+                    raise RuntimeError(f"Use um Docker sem recursos do projeto {project}.")
+        networks = output("network", "ls", "--format", "{{.Name}}").splitlines()
+        if any(n == "infralab-interna" or n.startswith(("infralab-fase", "infralab-chamados")) for n in networks):
+            raise RuntimeError("O Docker já tem redes com nomes do InfraLab.")
+        existing = output("volume", "ls", "-q").splitlines()
+        volumes = {key: value[0] for key, value in VOLUMES.items()}
+        if set(existing) & set(volumes.values()):
+            raise RuntimeError("O Docker já tem volumes com nomes do InfraLab.")
+        for port in (8080, 8081, 8082, 3000):
+            with socket.socket() as sock:
+                try:
+                    sock.bind(("127.0.0.1", port))
+                except OSError:
+                    raise RuntimeError(f"Porta local indisponível: {port}.") from None
+        # mkdir exclusivo evita sobrepor um destino criado após a verificação.
+        destination.mkdir(mode=0o700)
+        shutil.copytree(payload / "config", destination, dirs_exist_ok=True)
+        phases = destination / "fases"
+        p2, p3, p4 = (phases / phase for phase in (F2, F3, F4))
+        for phase in (p3, p4):
+            (phase / ".env").chmod(0o600)
+        state_dir = p4 / ".bridge"
+        shutil.copytree(payload / "bridge", state_dir)
+        state_dir.chmod(0o700)
+        for path in state_dir.iterdir():
+            path.chmod(0o600)
+        subprocess.run(["./lab", "up"], cwd=p2, check=True)
+        monitor = ("compose.yaml",)
+        glpi = ("compose.yaml", "acesso.yaml")
+        compose(p3, monitor, "create")
+        compose(p4, glpi, "create")
+        with resources() as (tag, label):
+            network = f"il-reconstruct-{tag}"
+            docker("network", "create", "--internal", "--label", label, network, stdout=subprocess.DEVNULL)
+            load_databases(payload, version, volumes, tag, label, network)
+            restore_files(payload, volumes, label)
+        compose(p3, monitor, "up", "-d", "--wait", "--wait-timeout", "240", "--no-recreate")
+        compose(p4, glpi, "up", "-d", "--wait", "--wait-timeout", "240", "--no-recreate")
+        subprocess.run(["./lab", "test"], cwd=p3, check=True)
+        subprocess.run(["./lab", "test"], cwd=p4, check=True)
+        compose(p4, ("bridge.yaml",), "up", "-d", "--wait", "--wait-timeout", "160",
+                extra={"LAB_UID": str(os.getuid()), "LAB_GID": str(os.getgid())})
+        subprocess.run(["./lab", "bridge-test"], cwd=p4, check=True)
+    print(f"Serviços recuperados em {destination}")
+
+
+def verify():
+    archives = sorted(DEST.glob("infralab-*.tar.gz"))
+    if not archives:
+        raise RuntimeError("Nenhum backup encontrado.")
+    for archive in archives:
+        manifest = verified(archive)
+        with tarfile.open(archive, "r:gz") as tar:
+            tar.getmembers()
+        print(f"OK {archive.name} {manifest['bytes']} bytes SHA-256 {manifest['sha256']}")
+
+
+def interrupted(signum, _frame):
+    # A primeira interrupção encerra a operação pelo fluxo normal de limpeza.
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    raise SystemExit(128 + signum)
+
+
+def main():
+    os.umask(0o077)
+    signal.signal(signal.SIGTERM, interrupted)
+    signal.signal(signal.SIGINT, interrupted)
+    parser = argparse.ArgumentParser(prog="./lab")
+    commands = parser.add_subparsers(dest="action", required=True)
+    commands.add_parser("backup")
+    commands.add_parser("verify")
+    commands.add_parser("restore-test").add_argument("arquivo", type=Path)
+    recovery = commands.add_parser("reconstruct")
+    recovery.add_argument("arquivo", type=Path)
+    recovery.add_argument("diretorio", type=Path)
+    args = parser.parse_args()
+    if args.action == "backup":
+        backup()
+    elif args.action == "verify":
+        verify()
+    elif args.action == "restore-test":
+        restore_test(args.arquivo)
+    else:
+        reconstruct(args.arquivo, args.diretorio)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, ValueError, KeyError, RuntimeError, sqlite3.Error, tarfile.TarError,
+            subprocess.SubprocessError) as exc:
+        sys.exit(str(exc))

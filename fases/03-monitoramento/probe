@@ -1,0 +1,28 @@
+#!/bin/bash
+set -u
+export LC_ALL=C
+start=${EPOCHREALTIME/./}
+ok=0
+case "$1" in
+  dns)
+    command -v busybox grep >/dev/null || exit 2
+    if result=$(busybox timeout 4 busybox nslookup -type=A web.infralab.test 172.29.240.2 2>/dev/null) &&
+       grep -Eq '^Address: +172\.29\.240\.10$' <<< "$result"; then ok=1; fi ;;
+  http)
+    if code=$(curl -q --noproxy '*' --resolve web.infralab.test:80:172.29.240.10 \
+      --connect-timeout 2 --max-time 4 -s -o /dev/null -w '%{http_code}' http://web.infralab.test/); then
+      if [[ $code == 200 ]]; then ok=1; fi
+    else
+      case $? in
+        7|16|18|28|52|55|56|92) ok=0 ;;
+        *) exit 2 ;;
+      esac
+    fi ;;
+  *) exit 2 ;;
+esac
+if (( !ok )); then
+  printf '{"ok":0}\n'
+  exit 0
+fi
+elapsed=$((${EPOCHREALTIME/./} - start))
+printf '{"ok":1,"ms":%d.%03d}\n' "$((elapsed / 1000))" "$((elapsed % 1000))"
